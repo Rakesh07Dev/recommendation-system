@@ -1,13 +1,11 @@
 import ast
-
 import pandas as pd
-
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
 # =========================================================
-# 1. LOAD DATA
+# LOAD DATA
 # =========================================================
 
 movies = pd.read_csv(
@@ -15,17 +13,17 @@ movies = pd.read_csv(
     low_memory=False
 )
 
-ratings = pd.read_csv(
-    "ratings_small.csv"
-)
-
 links = pd.read_csv(
     "links_small.csv"
 )
 
+ratings = pd.read_csv(
+    "ratings_small.csv"
+)
+
 
 # =========================================================
-# 2. CLEAN MOVIE DATA
+# CLEAN IDs
 # =========================================================
 
 movies["id"] = pd.to_numeric(
@@ -53,7 +51,7 @@ links["tmdbId"] = links["tmdbId"].astype(int)
 
 
 # =========================================================
-# 3. CONNECT MOVIELENS IDs TO TMDB IDs
+# MOVIE DATA
 # =========================================================
 
 movie_data = links.merge(
@@ -70,37 +68,7 @@ movie_data = links.merge(
 
 
 # =========================================================
-# 4. COLLABORATIVE FILTERING
-# =========================================================
-
-user_movie = ratings.pivot_table(
-    index="userId",
-    columns="movieId",
-    values="rating",
-    fill_value=0
-)
-
-print(
-    "User-movie matrix:",
-    user_movie.shape
-)
-
-
-movie_similarity = cosine_similarity(
-    user_movie.T
-)
-
-movie_ids = user_movie.columns.tolist()
-
-movie_index = {
-    movie_id: index
-    for index, movie_id
-    in enumerate(movie_ids)
-}
-
-
-# =========================================================
-# 5. CONTENT-BASED FILTERING
+# CONTENT-BASED MODEL
 # =========================================================
 
 movies["genres"] = movies[
@@ -112,19 +80,20 @@ tfidf = TfidfVectorizer(
     stop_words="english"
 )
 
-
 genre_matrix = tfidf.fit_transform(
     movies["genres"]
 )
 
 
-content_similarity = cosine_similarity(
-    genre_matrix
-)
+# =========================================================
+# IMPORTANT:
+# We DO NOT calculate the full cosine_similarity matrix.
+# It can consume huge amounts of memory.
+# =========================================================
 
 
 # =========================================================
-# 6. MOVIE TITLES FOR DROPDOWN
+# MOVIE TITLES
 # =========================================================
 
 def get_movie_titles():
@@ -138,32 +107,7 @@ def get_movie_titles():
 
 
 # =========================================================
-# 7. GET MOVIE METADATA
-# =========================================================
-
-def get_movie_metadata(movie_id):
-
-    result = movie_data[
-        movie_data["movieId"] == movie_id
-    ]
-
-    if result.empty:
-        return None
-
-    row = result.iloc[0]
-
-    metadata = movies[
-        movies["id"] == int(row["id"])
-    ]
-
-    if metadata.empty:
-        return None
-
-    return metadata.iloc[0]
-
-
-# =========================================================
-# 8. GET GENRES
+# GET GENRES
 # =========================================================
 
 def get_genres(value):
@@ -180,20 +124,40 @@ def get_genres(value):
         genres = [
             genre["name"]
             for genre in genre_list
-            if "name" in genre
+            if isinstance(genre, dict)
+            and "name" in genre
         ]
 
         if genres:
             return ", ".join(genres)
 
-    except:
+    except Exception:
         pass
 
     return "Unknown"
 
 
 # =========================================================
-# 9. CONTENT-BASED RECOMMENDATIONS
+# FIND MOVIE
+# =========================================================
+
+def find_movie(title):
+
+    matches = movie_data[
+        movie_data["title"]
+        .fillna("")
+        .str.lower()
+        == title.lower()
+    ]
+
+    if matches.empty:
+        return None
+
+    return matches.iloc[0]
+
+
+# =========================================================
+# CONTENT RECOMMENDATIONS
 # =========================================================
 
 def content_recommend(
@@ -201,32 +165,42 @@ def content_recommend(
     number=5
 ):
 
-    matches = movies[
-        movies["title"]
-        .fillna("")
-        .str.lower()
-        == movie_title.lower()
-    ]
+    selected = find_movie(
+        movie_title
+    )
 
-    if matches.empty:
+    if selected is None:
         return []
 
-    index = matches.index[0]
-
-    scores = list(
-        enumerate(
-            content_similarity[index]
+    movie_index = movies[
+        movies["id"] == int(
+            selected["id"]
         )
-    )
+    ].index
 
-    scores.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
+    if len(movie_index) == 0:
+        return []
+
+    index = movie_index[0]
+
+    # Calculate similarity ONLY for the
+    # selected movie instead of the entire matrix.
+
+    similarities = cosine_similarity(
+        genre_matrix[index],
+        genre_matrix
+    ).flatten()
+
+    similar_indices = similarities.argsort()[
+        ::-1
+    ]
 
     results = []
 
-    for i, score in scores[1:]:
+    for i in similar_indices:
+
+        if i == index:
+            continue
 
         row = movies.iloc[i]
 
@@ -235,9 +209,45 @@ def content_recommend(
         if pd.isna(title):
             continue
 
+        # Find MovieLens ID
+        link_match = links[
+            links["tmdbId"]
+            == int(row["id"])
+        ]
+
+        if link_match.empty:
+            continue
+
+        movie_id = link_match.iloc[0][
+            "movieId"
+        ]
+
         results.append({
+
+            "movieId": int(movie_id),
+
             "title": title,
-            "similarity": float(score)
+
+            "genres": get_genres(
+                row["genres"]
+            ),
+
+            "rating": float(
+                row["vote_average"]
+            )
+            if pd.notna(row["vote_average"])
+            else 0,
+
+            "poster": (
+                "https://image.tmdb.org/t/p/w500"
+                + str(row["poster_path"])
+            )
+            if pd.notna(row["poster_path"])
+            else None,
+
+            "similarity": float(
+                similarities[i]
+            )
         })
 
         if len(results) >= number:
@@ -247,7 +257,7 @@ def content_recommend(
 
 
 # =========================================================
-# 10. MAIN RECOMMENDER
+# MAIN RECOMMENDER
 # =========================================================
 
 def recommend(
@@ -255,215 +265,7 @@ def recommend(
     number=5
 ):
 
-    # -----------------------------------------------------
-    # Find selected movie
-    # -----------------------------------------------------
-
-    matches = movie_data[
-        movie_data["title"]
-        .fillna("")
-        .str.lower()
-        == movie_title.lower()
-    ]
-
-    if matches.empty:
-        return []
-
-    selected = matches.iloc[0]
-
-    movie_id = selected["movieId"]
-
-    # -----------------------------------------------------
-    # Check collaborative filtering
-    # -----------------------------------------------------
-
-    collaborative_results = {}
-
-    if movie_id in movie_index:
-
-        index = movie_index[movie_id]
-
-        scores = list(
-            enumerate(
-                movie_similarity[index]
-            )
-        )
-
-        scores.sort(
-            key=lambda x: x[1],
-            reverse=True
-        )
-
-        for i, score in scores[1:]:
-
-            recommended_id = movie_ids[i]
-
-            collaborative_results[
-                recommended_id
-            ] = float(score)
-
-
-    # -----------------------------------------------------
-    # Content similarity
-    # -----------------------------------------------------
-
-    content_results = {}
-
-    content_matches = movies[
-        movies["id"] == int(selected["id"])
-    ]
-
-    if not content_matches.empty:
-
-        content_index = content_matches.index[0]
-
-        scores = list(
-            enumerate(
-                content_similarity[
-                    content_index
-                ]
-            )
-        )
-
-        scores.sort(
-            key=lambda x: x[1],
-            reverse=True
-        )
-
-        for i, score in scores[1:]:
-
-            row = movies.iloc[i]
-
-            tmdb_id = row["id"]
-
-            link_match = links[
-                links["tmdbId"] == int(tmdb_id)
-            ]
-
-            if link_match.empty:
-                continue
-
-            recommended_id = (
-                link_match.iloc[0]["movieId"]
-            )
-
-            content_results[
-                recommended_id
-            ] = float(score)
-
-
-    # -----------------------------------------------------
-    # Combine scores
-    # -----------------------------------------------------
-
-    all_movie_ids = set(
-        collaborative_results.keys()
-    ) | set(
-        content_results.keys()
+    return content_recommend(
+        movie_title,
+        number
     )
-
-    combined = []
-
-    for recommended_id in all_movie_ids:
-
-        collaborative_score = (
-            collaborative_results
-            .get(recommended_id, 0)
-        )
-
-        content_score = (
-            content_results
-            .get(recommended_id, 0)
-        )
-
-        # 70% collaborative
-        # 30% content
-        final_score = (
-            0.7 * collaborative_score
-            +
-            0.3 * content_score
-        )
-
-        combined.append(
-            (
-                recommended_id,
-                final_score
-            )
-        )
-
-
-    # Highest score first
-    combined.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-
-    # -----------------------------------------------------
-    # Build final results
-    # -----------------------------------------------------
-
-    recommendations = []
-
-    for recommended_id, final_score in combined:
-
-        metadata = get_movie_metadata(
-            recommended_id
-        )
-
-        if metadata is None:
-            continue
-
-        title = metadata["title"]
-
-        if pd.isna(title):
-            continue
-
-        # Genres
-        genres = get_genres(
-            metadata["genres"]
-        )
-
-        # Rating
-        rating = metadata["vote_average"]
-
-        if pd.isna(rating):
-            rating = 0
-
-        # Poster
-        poster_path = metadata[
-            "poster_path"
-        ]
-
-        if pd.isna(poster_path):
-
-            poster = None
-
-        else:
-
-            poster = (
-                "https://image.tmdb.org/t/p/w500"
-                + str(poster_path)
-            )
-
-        recommendations.append({
-
-            "title": title,
-
-            "genres": genres,
-
-            "rating": float(rating),
-
-            "poster": poster,
-
-            "similarity": float(
-                final_score
-            )
-        })
-
-
-        if len(recommendations) >= number:
-            break
-
-
-    return recommendations
